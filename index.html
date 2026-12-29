@@ -750,7 +750,7 @@
     }
 
     function saveState() {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { showToast('Penyimpanan penuh, data belum tersimpan. Kurangi foto menu.'); }
     }
 
     let state = loadState();
@@ -1589,6 +1589,7 @@
         document.getElementById('cashIn').value = b.dataset.cash; showChange();
       } else if (b.dataset.paid) {
         if (b.dataset.paid === 'TUNAI' && Number(document.getElementById('cashIn').value) < tx.totalAmount) return showToast('Uang diterima masih kurang.');
+        if (b.dataset.paid === 'TUNAI') tx.cash = Number(document.getElementById('cashIn').value);
         markInvoicePaid(tx.id, b.dataset.paid);
         if (b.dataset.paid !== 'TUNAI') body.innerHTML = '';
       }
@@ -1676,19 +1677,26 @@
       <form id="prodForm" class="grid sm:grid-cols-3 gap-2">
         <input id="pName" class="${field}" placeholder="Nama menu" aria-label="Nama menu" required>
         <input id="pPrice" class="${field}" type="number" min="1" placeholder="Harga (Rp)" aria-label="Harga" required>
+        <input id="pCat" class="${field}" placeholder="Kategori (opsional)" aria-label="Kategori">
+        <label class="text-xs sm:col-span-2">Foto menu (opsional)<input id="pImg" type="file" accept="image/*" class="${field}"></label>
         <button class="${btn}">Simpan menu</button></form>`);
     make(menu, `<input id="pSearch" class="${field}" placeholder="Cari menu" aria-label="Cari menu"><div id="pList" class="grid grid-cols-2 sm:grid-cols-4 gap-2"></div>`);
-    make(menu, `<div class="font-bold">Keranjang</div><div id="cartList"></div><button id="checkout" class="w-full py-3 rounded-lg bg-slate-900 text-white font-bold border border-slate-700"></button>`);
+    make(menu, `<div class="font-bold">Keranjang</div><div id="cartList"></div><div id="cartSum" class="text-2xl font-extrabold"></div>
+      <label class="block text-xs">Uang diterima (tunai)<input id="cartCash" type="number" inputmode="numeric" class="${field}"></label>
+      <div class="flex flex-wrap gap-2">${['pas', 5000, 10000, 20000, 50000, 100000].map(v => `<button class="${btn}" data-uang="${v}">${v === 'pas' ? 'Uang pas' : fmtRp(v)}</button>`).join('')}</div>
+      <div id="cartChange" class="font-bold" role="status"></div><button id="cashNow" class="${btn} w-full">Bayar tunai dan buat struk</button><button id="checkout" class="w-full py-3 rounded-lg bg-slate-900 text-white font-bold border border-slate-700"></button>`);
 
     function renderMenu() {
       const q = $('pSearch').value.toLowerCase();
-      const found = state.products.filter(p => p.name.toLowerCase().includes(q));
+      const found = state.products.filter(p => (p.name + ' ' + (p.cat || '')).toLowerCase().includes(q));
       $('pList').innerHTML = found.map(p => `<div class="rounded-lg border border-slate-200 p-3">
-        <button class="w-full text-left" data-add="${esc(p.id)}"><b class="block">${esc(p.name)}</b>${fmtRp(p.price)}</button>
-        <button class="text-xs underline mt-2" data-rm="${esc(p.id)}">Hapus</button></div>`).join('') || '<p class="col-span-full text-slate-500">Belum ada menu.</p>';
+        <button class="w-full text-left" data-add="${esc(p.id)}">${p.img ? `<img src="${esc(p.img)}" alt="" width="240" height="180" class="w-full aspect-[4/3] object-cover rounded-md mb-2">` : ''}<span class="block text-xs text-slate-500">${esc(p.cat)}</span><b class="block">${esc(p.name)}</b>${fmtRp(p.price)}</button>
+        <button class="text-xs underline mt-2 mr-3" data-edit="${esc(p.id)}">Ubah</button><button class="text-xs underline mt-2" data-rm="${esc(p.id)}">Hapus</button></div>`).join('') || '<p class="col-span-full text-slate-500">Belum ada menu.</p>';
       $('cartList').innerHTML = [...cart].map(([id, n]) => `<div class="flex justify-between items-center py-1"><span>${esc(state.products.find(p => p.id === id)?.name)} × ${n}</span>
         <span><button class="${btn}" data-dec="${esc(id)}" aria-label="Kurangi">−</button> <button class="${btn}" data-add="${esc(id)}" aria-label="Tambah">+</button></span></div>`).join('') || '<p class="text-slate-500">Ketuk menu untuk menambah.</p>';
-      $('checkout').textContent = `Buat tagihan ${fmtRp(cartTotal())}`;
+      $('checkout').textContent = `Bayar QRIS / transfer ${fmtRp(cartTotal())}`;
+      $('cartSum').textContent = 'Total ' + fmtRp(cartTotal());
+      cartChange();
     }
     menu.addEventListener('click', (e) => {
       const d = e.target.closest('button')?.dataset;
@@ -1696,13 +1704,51 @@
       if (d.add) cart.set(d.add, (cart.get(d.add) || 0) + 1);
       if (d.dec) cart.get(d.dec) > 1 ? cart.set(d.dec, cart.get(d.dec) - 1) : cart.delete(d.dec);
       if (d.rm) return openConfirm('Hapus menu', 'Menu ini akan dihapus.', () => { state.products = state.products.filter(p => p.id !== d.rm); cart.delete(d.rm); saveState(); renderMenu(); });
+      if (d.uang) { $('cartCash').value = d.uang === 'pas' ? cartTotal() : d.uang; }
+      if (d.edit) {
+        const p = state.products.find(x => x.id === d.edit);
+        editing = p.id; $('pName').value = p.name; $('pPrice').value = p.price; $('pCat').value = p.cat || '';
+        $('pName').focus(); showToast('Ubah data lalu tekan Simpan menu.');
+      }
       renderMenu();
     });
     $('pSearch').oninput = renderMenu;
-    $('prodForm').onsubmit = (e) => {
+    let editing = null;
+    async function shrink(file) {
+      const bmp = await createImageBitmap(file);
+      const k = Math.min(1, 320 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement('canvas');
+      c.width = bmp.width * k; c.height = bmp.height * k;
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      return c.toDataURL('image/jpeg', 0.7);
+    }
+    $('prodForm').onsubmit = async (e) => {
       e.preventDefault();
-      state.products.push({ id: 'p' + Date.now(), name: $('pName').value.trim(), price: Math.round(Number($('pPrice').value)) });
-      saveState(); e.target.reset(); renderMenu();
+      const form = e.target;
+      const data = { name: $('pName').value.trim(), price: Math.round(Number($('pPrice').value)), cat: $('pCat').value.trim() };
+      try { if ($('pImg').files[0]) data.img = await shrink($('pImg').files[0]); }
+      catch { return showToast('Foto tidak bisa dibaca. Coba JPG atau PNG.'); }
+      const old = state.products.find(x => x.id === editing);
+      old ? Object.assign(old, data) : state.products.push({ id: 'p' + Date.now(), ...data });
+      editing = null; saveState(); form.reset(); renderMenu();
+    };
+    function cartChange() {
+      const cash = Number($('cartCash').value), diff = cash - cartTotal();
+      $('cartChange').textContent = !cash ? '' : diff < 0 ? `Kurang ${fmtRp(-diff)}` : `Kembalian ${fmtRp(diff)}`;
+    }
+    $('cartCash').oninput = cartChange;
+    $('cashNow').onclick = () => {
+      const total = cartTotal(), cash = Number($('cartCash').value);
+      if (!cart.size) return showToast('Keranjang masih kosong.');
+      if (cash < total) return showToast('Uang diterima masih kurang.');
+      const fee = $('feeTypeSelect').value, uniq = $('uniqueCodeToggle').checked;
+      $('feeTypeSelect').value = 'none'; $('uniqueCodeToggle').checked = false;
+      $('amountInput').value = total;
+      $('qrisForm').requestSubmit();
+      $('feeTypeSelect').value = fee; $('uniqueCodeToggle').checked = uniq;
+      const tx = state.transactions[0];
+      tx.cash = cash; markInvoicePaid(tx.id, 'TUNAI'); $('cartCash').value = ''; renderMenu();
+      switchTab('generate'); showStruk();
     };
     $('checkout').onclick = () => {
       if (!cart.size) return showToast('Keranjang masih kosong.');
@@ -1717,17 +1763,64 @@
       cart.clear(); saveState(); renderMenu();
     });
 
+    const W = 30;
+    const mid = (t) => ' '.repeat(Math.max(0, Math.floor((W - t.length) / 2))) + t;
+    const row = (l, r) => l.length + r.length < W ? l + ' '.repeat(W - l.length - r.length) + r : l + '\n' + r.padStart(W);
+    const wrap = (t) => (t || '').match(new RegExp(`.{1,${W}}(\\s|$)|.{1,${W}}`, 'g'))?.map(x => mid(x.trim())) || [];
     function receipt() {
       const t = state.transactions.find(x => x.id === currentPreview.id);
       if (!t) return null;
-      return [state.storeName, t.id, new Date(t.createdAt).toLocaleString('id-ID'), '------------------------',
-        ...(t.items || []).map(i => `${i.name}\n  ${i.qty} x ${fmtRp(i.price)} = ${fmtRp(i.qty * i.price)}`),
-        t.feeAmount ? `Biaya: ${fmtRp(t.feeAmount)}` : '', t.uniqueCode ? `Kode unik: ${fmtRp(t.uniqueCode)}` : '',
-        `TOTAL: ${fmtRp(t.totalAmount)}`, t.status === 'PAID' ? `LUNAS (${t.method || 'QRIS'})` : 'BELUM DIBAYAR', '', 'Terima kasih'].filter((l, i) => l || i > 6).join('\n');
+      const d = new Date(t.createdAt), line = '-'.repeat(W), paid = t.status === 'PAID';
+      return [
+        ...wrap(state.storeName), ...wrap(state.address), state.storeWa ? mid('Telp/WA ' + state.storeWa) : null, line,
+        row('Tanggal', d.toLocaleDateString('id-ID')), row('Jam', d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })),
+        row('No', t.id), t.queue ? row('Antrean', '#' + String(t.queue).padStart(3, '0')) : null,
+        state.cashier ? row('Kasir', state.cashier) : null, line,
+        ...(t.items || [{ name: 'Pembayaran', qty: 1, price: t.baseAmount }]).map(i => `${i.name}\n${row(`  ${i.qty} x ${fmtRp(i.price)}`, fmtRp(i.qty * i.price))}`),
+        line, row('Subtotal', fmtRp(t.baseAmount)),
+        t.feeAmount ? row('Biaya admin', fmtRp(t.feeAmount)) : null, t.uniqueCode ? row('Kode unik', fmtRp(t.uniqueCode)) : null,
+        row('TOTAL', fmtRp(t.totalAmount)),
+        t.cash ? row('Tunai', fmtRp(t.cash)) : null, t.cash ? row('Kembali', fmtRp(t.cash - t.totalAmount)) : null,
+        row('Metode', paid ? (t.method || 'QRIS') : '-'), row('Status', paid ? 'LUNAS' : 'BELUM BAYAR'),
+        line, ...wrap(state.footer || 'Terima kasih atas kunjungan Anda')
+      ].filter(x => x !== null).join('\n');
     }
-    const rc = make(pay.parentElement, `<div class="font-bold">Struk</div><div class="flex gap-2"><button id="printRc" class="${btn}">Cetak struk</button><button id="waRc" class="${btn}">Kirim via WhatsApp</button></div>`);
+    function showStruk() {
+      const r = receipt();
+      if (!r) return showToast('Buat tagihan dulu.');
+      $('strukView').textContent = r; $('strukView').classList.remove('hidden');
+      $('strukView').scrollIntoView({ block: 'nearest' });
+    }
+    const rc = make(pay.parentElement, `<div class="font-bold">Struk</div><pre id="strukView" class="hidden overflow-x-auto text-xs font-mono p-3 rounded-lg border border-slate-200"></pre><div class="flex flex-wrap gap-2"><button id="seeRc" class="${btn}">Lihat struk</button><button id="pngRc" class="${btn}">Unduh PNG</button><button id="printRc" class="${btn}">Cetak struk</button><button id="waRc" class="${btn}">Kirim via WhatsApp</button></div>`);
     $('printRc').onclick = () => { const r = receipt(); if (!r) return showToast('Buat tagihan dulu.'); $('struk').textContent = r; window.print(); };
     $('waRc').onclick = () => { const r = receipt(); if (!r) return showToast('Buat tagihan dulu.'); window.open('https://wa.me/?text=' + encodeURIComponent(r), '_blank', 'noopener'); };
+
+    $('seeRc').onclick = showStruk;
+    $('pngRc').onclick = () => {
+      const r = receipt();
+      if (!r) return showToast('Buat tagihan dulu.');
+      const lines = r.split('\n'), c = document.createElement('canvas'), x = c.getContext('2d');
+      c.width = 600; c.height = lines.length * 28 + 48;
+      x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+      x.fillStyle = '#000'; x.font = '31px monospace';
+      lines.forEach((l, i) => x.fillText(l, 20, 48 + i * 28, 560));
+      const a = document.createElement('a');
+      a.href = c.toDataURL(); a.download = `struk-${currentPreview.id}.png`; a.click();
+    };
+    $('qrisForm').addEventListener('submit', () => {
+      const tx = state.transactions[0];
+      if (!tx || tx.queue) return;
+      const day = new Date().toDateString();
+      state.queue = state.queue?.day === day ? { day, n: state.queue.n + 1 } : { day, n: 1 };
+      tx.queue = state.queue.n; saveState();
+      $('strukView').classList.add('hidden');
+    });
+    [['address', 'Alamat toko'], ['cashier', 'Nama kasir'], ['footer', 'Pesan di bawah struk']].forEach(([key, label]) => {
+      const i = document.createElement('input');
+      i.className = field; i.placeholder = label; i.setAttribute('aria-label', label); i.value = state[key] || '';
+      $('saveProfile').before(i);
+      $('saveProfile').addEventListener('click', () => { state[key] = i.value.trim(); saveState(); });
+    });
 
     const kas = make($('tab-dashboard'), `<div class="font-bold">Buku kas: pengeluaran</div>
       <form id="expForm" class="grid sm:grid-cols-3 gap-2"><input id="eNote" class="${field}" placeholder="Keperluan" aria-label="Keperluan" required><input id="eAmt" class="${field}" type="number" min="1" placeholder="Nominal (Rp)" aria-label="Nominal" required><button class="${btn}">Catat pengeluaran</button></form>
